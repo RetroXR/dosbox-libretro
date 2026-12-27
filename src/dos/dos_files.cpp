@@ -2544,6 +2544,10 @@ void DOS_SetupFiles (void) {
 		swapInDisksSpecificDrive = -1;
 	}
 	Drives[25]=new Virtual_Drive();
+#ifdef __LIBRETRO__
+	void LIBRETRO_DrivesStarted(void);
+	LIBRETRO_DrivesStarted();
+#endif
 }
 
 // save state support
@@ -2824,6 +2828,10 @@ bool AttachToBiosAndIdeByLetter(imageDisk* image, const char drive, const unsign
 imageDiskMemory* CreateRamDrive(Bitu sizes[], const int reserved_cylinders, const bool forceFloppy, Program* obj);
 #endif
 
+#ifdef __LIBRETRO__
+fatDrive *LIBRETRO_EmptyFloppy(void);
+#endif
+
 void unmount(int lcv) {
     if (!Drives[lcv] || lcv>=DOS_DRIVES-1) return;
     const isoDrive* cdrom = dynamic_cast<isoDrive*>(Drives[lcv]);
@@ -2982,6 +2990,10 @@ void POD_Load_DOS_Files( std::istream& stream )
                         if (imageDiskVHD::Open(dinfo+9, false, &vhdImage)==imageDiskVHD::OPEN_SUCCESS)
                             newDrive = new fatDrive(vhdImage, options);
                         vhdImage = NULL;
+#ifdef __LIBRETRO__
+                    } else if (!strcmp(dinfo+9,"empty")) {
+                        newDrive = LIBRETRO_EmptyFloppy();
+#endif
                     } else if (!opts.mounttype && *(dinfo+9))
                         newDrive = new fatDrive(dinfo+9, opts.bytesector, opts.cylsector, opts.headscyl, opts.cylinders, options);
                     if (newDrive && newDrive->created_successfully) {

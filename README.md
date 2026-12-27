@@ -12,12 +12,14 @@ The emulator is the upstream DOSBox-X source; the libretro layer is in `libretro
 |---------|--------------------|
 | `.zip`, `.7z` | Mounted as drive C: without unpacking. If everything in the archive is in one folder, the prompt starts there, and if one program in that folder is clearly the game (the only `.exe`, `.com` or `.bat` that is not a setup program, or the one named like the folder or the archive), it is started. |
 | `.iso`, `.cue`, `.chd` | Mounted as CD-ROM drive D:, the prompt on D:. |
-| `.m3u` | A list of a game's discs (CD images) or floppies, one per line, relative to the list: mounted together as D: (CDs) or A: (floppies), swapped from RetroArch's Disc Control menu. |
+| `.m3u` | A list of a game's discs (CD images) or floppies, one per line, relative to the list: the first is mounted as D: (CDs) or A: (floppies), the others are swapped in from RetroArch's Disc Control menu. |
 | `.conf` | A DOSBox-X configuration: its settings and its `[autoexec]` decide everything (machine, mounts, the program or `BOOT`). The core options are not applied over it, as an installed Windows would see different hardware. |
 | `.exe`, `.com`, `.bat` | Its folder is mounted as C: and the program is started. |
 | `.img`, `.ima`, `.vhd` | A floppy or hard disk image, handed to DOSBox-X as it is. |
 
 Paths from the frontend's virtual file system (Android's `saf://` and the like) work for all of them.
+
+Disc Control also takes images that are not in the content (RetroArch's "Load New Disc"): floppies go into A:, CDs into the CD drive, while a program or a booted system runs. A booted system has only the drives it was started with, so its configuration must mount a floppy or a CD before `BOOT` for that drive to be there.
 
 ### Configurations
 

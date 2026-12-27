@@ -59,6 +59,9 @@ public:
 	static void CycleDisks(int drive, bool notify, bool rev = false, unsigned int position=0);
 	static void CycleAllDisks(bool rev=false);
 	static void CycleAllCDs(bool rev=false);
+#ifdef __LIBRETRO__
+	static void ReplaceDisk(int drive, DOS_Drive* disk);
+#endif
 	static void Init(Section* s);
 	
 	static void SaveState( std::ostream& stream );
@@ -444,6 +447,10 @@ public:
 	bool directoryChange(uint32_t dirClustNumber, const direntry *useEntry, int32_t entNum);
 	const FAT_BootSector::bpb_union_t &GetBPB(void);
 	void SetBPB(const FAT_BootSector::bpb_union_t &bpb);
+#ifdef __LIBRETRO__
+	void EjectMedia(void);
+	void MarkUnreadable(void);
+#endif
 	imageDisk *loadedDisk = NULL;
 	uint8_t req_ver_major = 0,req_ver_minor = 0;
 	bool created_successfully = true;
@@ -1160,6 +1167,9 @@ public:
 #endif
 	bool readSector(uint8_t *buffer, uint32_t sector) const;
 	void setFileName(const char* fileName);
+#ifdef __LIBRETRO__
+	int ChangeMedia(const char* path);
+#endif
 	char const* GetLabel(void) override {return discLabel;};
 	void Activate(void) override;
 private:

@@ -391,60 +391,199 @@ static void archive_program(const std::string &path, bool zip, std::string &fold
     }
 }
 
-/* ---- disk control: the content's CDs (D:) or floppies (A:) ---- */
+/* ---- disk control: floppies in A:, CDs in the CD drive (D:) ---- */
 
-int LIBRETRO_DiskCount(int drive);
-int LIBRETRO_DiskIndex(int drive);
-void LIBRETRO_DiskSet(int drive, unsigned int index);
+bool LIBRETRO_DiskReady(void);
+bool LIBRETRO_DrivesNew(void);
+std::string LIBRETRO_DiskMounted(bool cd);
+bool LIBRETRO_DiskChange(bool cd, const char *path);
 
-static int disk_drive = -1; /* 3 = D:, 0 = A: */
-static std::vector<std::string> disk_paths;
+static void show_message(const std::string &text);
+static bool is_cd_image(const std::string &path);
+static bool is_floppy_image(const std::string &path);
+
+enum { DRIVE_FLOPPY, DRIVE_CD, DRIVE_COUNT };
+
+/* What the frontend wants in a drive. Changes are made on the emulation
+ * thread, between two of its frames (libretro_apply_disks) */
+struct disk_drive_state {
+    std::string want; /* empty: no disk */
+    bool changed;     /* not done yet */
+    bool touched;     /* the frontend changed this drive since the content was loaded */
+};
+
+static disk_drive_state disk_drives[DRIVE_COUNT];
+static std::vector<std::string> disk_paths; /* an added image has no path until it is replaced */
+static unsigned disk_index;
 static bool disk_ejected;
+static unsigned initial_index;
+static std::string initial_path;
 
-static unsigned disk_count(void)
+static int drive_of(const std::string &path)
 {
-    const int mounted = disk_drive < 0 ? 0 : LIBRETRO_DiskCount(disk_drive);
-    return mounted > 0 ? (unsigned)mounted : (unsigned)disk_paths.size();
+    return is_cd_image(path) ? DRIVE_CD : DRIVE_FLOPPY;
 }
+
+static void drive_set(int drive, const std::string &path, bool again)
+{
+    disk_drive_state &d = disk_drives[drive];
+    if (d.want == path && !again)
+        return;
+    d.want = path;
+    d.changed = d.touched = true;
+}
+
+static bool have_disk(void) { return disk_index < disk_paths.size() && !disk_paths[disk_index].empty(); }
 
 static bool RETRO_CALLCONV disk_set_eject_state(bool ejected)
 {
+    if (ejected == disk_ejected)
+        return true;
     disk_ejected = ejected;
+    if (have_disk())
+        drive_set(drive_of(disk_paths[disk_index]), ejected ? std::string() : disk_paths[disk_index], true);
     return true;
 }
 static bool RETRO_CALLCONV disk_get_eject_state(void) { return disk_ejected; }
-static unsigned RETRO_CALLCONV disk_get_image_index(void)
-{
-    return disk_drive >= 0 && LIBRETRO_DiskCount(disk_drive) > 0 ? (unsigned)LIBRETRO_DiskIndex(disk_drive) : 0;
-}
+static unsigned RETRO_CALLCONV disk_get_image_index(void) { return disk_index; }
 static bool RETRO_CALLCONV disk_set_image_index(unsigned index)
 {
-    if (index >= disk_count())
-        return index == disk_count(); /* no disk: left as it is */
-    /* before the machine has mounted them, nothing to change */
-    if (disk_drive >= 0 && LIBRETRO_DiskCount(disk_drive) > 1)
-        LIBRETRO_DiskSet(disk_drive, index);
+    if (index > disk_paths.size())
+        return false;
+    /* the number of images: no disk */
+    if (index == disk_paths.size() && !disk_ejected && have_disk())
+        drive_set(drive_of(disk_paths[disk_index]), std::string(), false);
+    disk_index = index;
+    if (!disk_ejected && have_disk())
+        drive_set(drive_of(disk_paths[index]), disk_paths[index], false);
     return true;
 }
-static unsigned RETRO_CALLCONV disk_get_num_images(void) { return disk_count(); }
-static bool RETRO_CALLCONV disk_replace_image_index(unsigned, const struct retro_game_info *) { return false; }
-static bool RETRO_CALLCONV disk_add_image_index(void) { return false; }
-static bool RETRO_CALLCONV disk_set_initial_image(unsigned, const char *) { return false; }
+static unsigned RETRO_CALLCONV disk_get_num_images(void) { return (unsigned)disk_paths.size(); }
+static bool RETRO_CALLCONV disk_replace_image_index(unsigned index, const struct retro_game_info *info)
+{
+    if (index >= disk_paths.size())
+        return false;
+    const std::string path = info && info->path ? info->path : "";
+    if (!path.empty() && !is_cd_image(path) && !is_floppy_image(path)) {
+        log_printf(RETRO_LOG_WARN, "[dosbox-x] not a CD or floppy image: %s\n", path.c_str());
+        return false;
+    }
+    const std::string old = disk_paths[index];
+    if (!old.empty() && old != path && disk_drives[drive_of(old)].want == old)
+        drive_set(drive_of(old), std::string(), false);
+    if (!info) {
+        disk_paths.erase(disk_paths.begin() + index);
+        if (disk_index > index)
+            disk_index--;
+        else if (disk_index == index)
+            disk_index = (unsigned)disk_paths.size();
+        return true;
+    }
+    disk_paths[index] = path;
+    if (index == disk_index && !disk_ejected && !path.empty())
+        drive_set(drive_of(path), path, false);
+    return true;
+}
+static bool RETRO_CALLCONV disk_add_image_index(void)
+{
+    /* "no disk" stays selected */
+    if (disk_index == disk_paths.size() && !disk_paths.empty())
+        disk_index++;
+    disk_paths.push_back(std::string());
+    return true;
+}
+static bool RETRO_CALLCONV disk_set_initial_image(unsigned index, const char *path)
+{
+    initial_index = index;
+    initial_path = path ? path : "";
+    return true;
+}
 static bool RETRO_CALLCONV disk_get_image_path(unsigned index, char *path, size_t len)
 {
-    if (index >= disk_paths.size() || !path || !len)
+    if (index >= disk_paths.size() || disk_paths[index].empty() || !path || !len)
         return false;
     snprintf(path, len, "%s", disk_paths[index].c_str());
     return true;
 }
 static bool RETRO_CALLCONV disk_get_image_label(unsigned index, char *label, size_t len)
 {
-    if (index >= disk_paths.size() || !label || !len)
+    if (index >= disk_paths.size() || disk_paths[index].empty() || !label || !len)
         return false;
     const std::string &p = disk_paths[index];
     const size_t slash = p.find_last_of("/\\");
     snprintf(label, len, "%s", slash == std::string::npos ? p.c_str() : p.c_str() + slash + 1);
     return true;
+}
+
+static unsigned disk_ready_frames;
+
+static void disks_reset(void)
+{
+    for (auto &d : disk_drives)
+        d = disk_drive_state();
+    disk_paths.clear();
+    disk_index = 0;
+    disk_ejected = false;
+    disk_ready_frames = 0;
+}
+
+/* The disks the content itself mounts */
+static void disks_from_content(const std::vector<std::string> &paths)
+{
+    disk_paths = paths;
+    if (initial_index < paths.size() && paths[initial_index] == initial_path)
+        disk_index = initial_index;
+    for (const auto &p : paths) {
+        std::string &want = disk_drives[drive_of(p)].want;
+        if (want.empty())
+            want = p;
+    }
+    if (have_disk())
+        disk_drives[drive_of(disk_paths[disk_index])].want = disk_paths[disk_index];
+}
+
+/* A loaded state has its own disks: the frontend's list follows them */
+static void disks_from_machine(void)
+{
+    for (int i = 0; i < DRIVE_COUNT; i++) {
+        disk_drive_state &d = disk_drives[i];
+        const std::string mounted = LIBRETRO_DiskMounted(i == DRIVE_CD);
+        d.changed = false;
+        if (mounted == d.want)
+            continue;
+        const bool current = have_disk() && drive_of(disk_paths[disk_index]) == i;
+        d.want = mounted;
+        if (!current)
+            continue;
+        disk_ejected = mounted.empty();
+        for (unsigned n = 0; n < disk_paths.size(); n++)
+            if (!mounted.empty() && disk_paths[n] == mounted)
+                disk_index = n;
+    }
+}
+
+void libretro_apply_disks(void)
+{
+    if (!LIBRETRO_DiskReady()) {
+        disk_ready_frames = 0;
+        return;
+    }
+    /* half a second, so the content's own mounts come first */
+    if (++disk_ready_frames < 30)
+        return;
+    const bool booted = LIBRETRO_DrivesNew();
+    for (int i = 0; i < DRIVE_COUNT; i++) {
+        disk_drive_state &d = disk_drives[i];
+        /* a reboot mounts the content's first disk again */
+        if (!d.changed && !(booted && d.touched && LIBRETRO_DiskMounted(i == DRIVE_CD) != d.want))
+            continue;
+        d.changed = false;
+        const char *name = i == DRIVE_CD ? "CD" : "floppy";
+        if (LIBRETRO_DiskChange(i == DRIVE_CD, d.want.c_str()))
+            log_printf(RETRO_LOG_INFO, "[dosbox-x] %s drive: %s\n", name, d.want.empty() ? "empty" : d.want.c_str());
+        else
+            show_message(std::string("Cannot use the ") + name + " image: " + d.want);
+    }
 }
 
 static void set_disk_control(void)
@@ -491,6 +630,24 @@ static bool is_cd_image(const std::string &path)
     const size_t dot = path.find_last_of('.');
     const std::string ext = dot == std::string::npos ? std::string() : lower(path.substr(dot));
     return ext == ".cue" || ext == ".iso" || ext == ".chd" || ext == ".bin" || ext == ".mds" || ext == ".ccd";
+}
+
+/* A hard disk image shares .img with the floppies: told apart by size */
+static bool is_floppy_image(const std::string &path)
+{
+    static const char *const exts[] = { ".img", ".ima", ".vfd", ".flp", ".dsk", ".xdf", ".fdi", ".hdm", ".nfd", ".d88", ".td0" };
+    const size_t dot = path.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : lower(path.substr(dot));
+    bool known = false;
+    for (const char *e : exts)
+        known = known || ext == e;
+    FILE *f = known ? lrvfs_fopen_any(path.c_str(), "rb") : nullptr;
+    if (!f)
+        return false;
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fclose(f);
+    return size > 0 && size <= 3 * 1024 * 1024;
 }
 
 static bool regular_file(const std::string &path)
@@ -594,21 +751,20 @@ static void emu_entry(void)
         args.push_back("IMGMOUNT D \"" + content_path + "\" -t iso");
         args.push_back("-c");
         args.push_back("D:");
-        disk_drive = 3;
-        disk_paths.assign(1, content_path);
     } else if (ext == ".m3u" && !disk_paths.empty()) {
         /* the discs of a game, swapped from the frontend's disk control:
          * CDs in D:, floppies in A: */
-        const bool cd = is_cd_image(disk_paths[0]);
-        std::string mount = cd ? "IMGMOUNT D" : "IMGMOUNT A";
-        for (const auto &p : disk_paths)
-            mount += " \"" + p + "\"";
-        mount += cd ? " -t iso" : " -t floppy";
+        const std::string &cd = disk_drives[DRIVE_CD].want, &floppy = disk_drives[DRIVE_FLOPPY].want;
+        if (!cd.empty()) {
+            args.push_back("-c");
+            args.push_back("IMGMOUNT D \"" + cd + "\" -t iso");
+        }
+        if (!floppy.empty()) {
+            args.push_back("-c");
+            args.push_back("IMGMOUNT A \"" + floppy + "\" -t floppy");
+        }
         args.push_back("-c");
-        args.push_back(mount);
-        args.push_back("-c");
-        args.push_back(cd ? "D:" : "A:");
-        disk_drive = cd ? 3 : 0;
+        args.push_back(drive_of(disk_paths[0]) == DRIVE_CD ? "D:" : "A:");
     } else if (is_conf) {
         /* a configuration whose [autoexec] mounts and starts everything
          * (eXoWin9x's Play.conf: IMGMOUNT of the disks, BOOT -l c) */
@@ -1188,6 +1344,8 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info)
 
 RETRO_API void retro_init(void)
 {
+    /* before the content: the frontend gives the initial image ahead of it */
+    set_disk_control();
     const char *dir = nullptr;
     if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
         system_dir = dir;
@@ -1214,7 +1372,6 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 
     static retro_keyboard_callback kb = { keyboard_event };
     environ_cb(RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK, &kb);
-    set_disk_control();
     set_input_descriptors();
     joystick_on = option_on("dosbox_x_joystick", true);
     emulated_fps = frame_rate_option();
@@ -1223,15 +1380,18 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
         return false;
 
     content_path = (game && game->path) ? game->path : "";
-    disk_drive = -1;
-    disk_paths.clear();
-    disk_ejected = false;
-    if (content_path.size() > 4 && lower(content_path.substr(content_path.size() - 4)) == ".m3u") {
-        disk_paths = m3u_images(content_path);
-        if (disk_paths.empty()) {
+    disks_reset();
+    const size_t dot = content_path.find_last_of('.');
+    const std::string ext = dot == std::string::npos ? std::string() : lower(content_path.substr(dot));
+    if (ext == ".m3u") {
+        const std::vector<std::string> images = m3u_images(content_path);
+        if (images.empty()) {
             log_printf(RETRO_LOG_ERROR, "[dosbox-x] %s lists no images\n", content_path.c_str());
             return false;
         }
+        disks_from_content(images);
+    } else if (ext == ".iso" || ext == ".cue" || ext == ".chd") {
+        disks_from_content({ content_path });
     }
 
     main_thread = co_active();
@@ -1416,6 +1576,7 @@ RETRO_API bool retro_unserialize(const void *data, size_t size)
         show_message("Cannot load the state: " + error);
         return false;
     }
+    disks_from_machine();
     return true;
 }
 RETRO_API void retro_cheat_reset(void) { }

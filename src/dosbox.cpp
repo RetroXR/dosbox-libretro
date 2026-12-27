@@ -596,6 +596,7 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
             busy_us = sched_ms = 0;
             throw int(3);
         }
+        libretro_apply_disks();
         resumed = std::chrono::steady_clock::now();
         measuring = true;
         ticksRemain = libretro_frame_ms();

@@ -13,6 +13,9 @@ unsigned libretro_frame_ms(void);
 void libretro_present(SDL_Surface *surface);
 /* the frontend asked for a reset since the last call (cleared) */
 bool libretro_reset_requested(void);
+
+/* The disks the frontend changed, put in or taken out of their drives */
+void libretro_apply_disks(void);
 /* DOSBox-X has stopped on an error (E_Exit): never returns */
 #ifdef __cplusplus
 [[noreturn]]

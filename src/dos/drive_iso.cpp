@@ -1171,6 +1171,38 @@ void isoDrive::setFileName(const char* fileName) {
 	strcat(info, fileName);
 }
 
+#ifdef __LIBRETRO__
+/* Another image, or "empty", in the same drive. The object stays: files open
+ * on the drive point at it, and MSCDEX and the IDE device keep their drive. */
+int isoDrive::ChangeMedia(const char* path) {
+	if (strlen(path) + sizeof("isoDrive ") > sizeof(info)) return 3;
+
+	const int error = UpdateMscdex(driveLetter, path, subUnit);
+	if (error) return error;
+	UpdateCDROMRef();
+	setFileName(path);
+
+#if !defined(OSFREE)
+	nextFreeDirIterator = 0;
+	for (auto &it : dirIterators) it.valid = false;
+	memset(sectorHashEntries, 0, sizeof(sectorHashEntries));
+	memset(&rootEntry, 0, sizeof(isoDirEntry));
+#endif
+
+	char buffer[32] = { 0 };
+	if (loadImage()) {
+		if (CDROM_IsEmpty(cdrom) || !MSCDEX_GetVolumeName(subUnit, buffer)) buffer[0] = 0;
+	} else {
+		strcpy(buffer, CDROM_IsAudioOnly(cdrom) ? "Audio_CD" : "Unknown_CD");
+	}
+	Set_Label(buffer, discLabel, true);
+
+	if (dos_kernel_disabled) MediaChange();
+	else MediaChangeImmediate();
+	return 0;
+}
+#endif
+
 /* because of the way this ties into IDE emulation through MSCDEX emulation, this must stay */
 int isoDrive::UpdateMscdex(char driveLetter, const char* path, uint8_t& subUnit) {
 	if (MSCDEX_HasDrive(driveLetter))
@@ -1578,7 +1610,8 @@ bool isoDrive::isRemovable(void) {
 }
 
 Bits isoDrive::UnMount(void) {
-	if(MSCDEX_RemoveDrive(driveLetter)) {
+	/* a reboot shuts MSCDEX down before the drives are unmounted */
+	if(!MSCDEX_HasDrive(driveLetter) || MSCDEX_RemoveDrive(driveLetter)) {
 		delete this;
 		return 0;
 	}

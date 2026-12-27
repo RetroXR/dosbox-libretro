@@ -20,6 +20,7 @@
 #include "dosbox.h"
 #include "dos_system.h"
 #include "bios_disk.h"
+#include "imagedisk_emptydrive.h"
 #include "drives.h"
 #include "setup.h"
 #include "mapper.h"
@@ -547,10 +548,185 @@ int DriveManager::UnmountDrive(int drive) {
 }
 
 #ifdef __LIBRETRO__
-/* The frontend's disk control: the images of one drive, as IMGMOUNT got them */
-int LIBRETRO_DiskCount(int drive) { return DriveManager::GetDisksSize(drive); }
-int LIBRETRO_DiskIndex(int drive) { return (int)DriveManager::GetCurrentDisk(drive); }
-void LIBRETRO_DiskSet(int drive, unsigned int index) { DriveManager::CycleDisks(drive, true, false, index + 1); }
+/* ---- the frontend's disk control: one floppy drive (A:), one CD drive ---- */
+
+bool FDC_AssignINT13Disk(unsigned char drv);
+void DOS_EnableDriveMenu(char drv);
+void IDE_Auto(signed char &index, bool &slave);
+bool IDE_controller_occupied(signed char index, bool slave);
+bool AttachToBiosByIndex(imageDisk* image, const unsigned char bios_drive_index);
+void MSCDEX_SetCDInterface(int intNr, int forceCD);
+extern bool dos_shell_running_program;
+
+/* disk takes the place of the drive's current one, which is not deleted */
+void DriveManager::ReplaceDisk(int drive, DOS_Drive* disk) {
+	DriveInfo& driveInfo = driveInfos[drive];
+	if (driveInfo.disks.empty()) {
+		driveInfo.disks.push_back(disk);
+		driveInfo.currentDisk = 0;
+	}
+	else {
+		driveInfo.disks[driveInfo.currentDisk] = disk;
+	}
+	if (Drives[drive]) strcpy(disk->curdir, Drives[drive]->curdir);
+	Drives[drive] = disk;
+}
+
+/* DOS has started since the power-on or reset; drives_new: and the frontend's
+ * disks were not compared with what it mounted yet */
+static bool dos_started, drives_new;
+
+void LIBRETRO_DrivesStarted(void) { dos_started = drives_new = true; }
+static void drives_reset(Section*) { dos_started = false; }
+
+bool LIBRETRO_DrivesNew(void) {
+	const bool r = drives_new;
+	drives_new = false;
+	return r;
+}
+
+/* The machine is up: a guest has booted, or DOS is past AUTOEXEC.BAT's own
+ * mounts (at the prompt, or in a program) */
+bool LIBRETRO_DiskReady(void) {
+	if (dos_kernel_disabled) return dos_started; /* else it is still the BIOS */
+	if (!first_shell || first_shell->config_shell) return false;
+	return !first_shell->bf || dos_shell_running_program;
+}
+
+static int cd_drive(void) {
+	for (int i = 2; i < DOS_DRIVES; i++)
+		if (dynamic_cast<isoDrive*>(Drives[i])) return i;
+	return -1;
+}
+
+/* The image in the drive, empty if none */
+std::string LIBRETRO_DiskMounted(bool cd) {
+	if (cd) {
+		const int drive = cd_drive();
+		const std::string name = drive < 0 ? "" : Drives[drive]->GetInfo() + 9;
+		return name == "empty" ? "" : name;
+	}
+	if (!imageDiskList[0] || imageDiskList[0]->class_id == imageDisk::ID_EMPTY_DRIVE) return "";
+	return imageDiskList[0]->diskname;
+}
+
+fatDrive *LIBRETRO_EmptyFloppy(void) {
+	std::vector<std::string> options;
+	fatDrive *drive = new fatDrive((imageDisk*)NULL, options);
+	drive->EjectMedia();
+	return drive;
+}
+
+static void set_floppy_image(imageDisk *image) {
+	if (!imageDiskList[0]) {
+		AttachToBiosByIndex(image, 0);
+		return;
+	}
+	image->Addref();
+	imageDiskList[0]->Release();
+	imageDiskList[0] = image;
+	imageDiskChange[0] = true;
+}
+
+/* Ejected drives that DOS files are still open on */
+static std::vector<fatDrive*> old_floppies;
+
+static void drop_floppy(fatDrive *old) {
+	if (old) old_floppies.push_back(old);
+	if (!dos_kernel_disabled && Files)
+		for (unsigned int i = 0; i < DOS_FILES; i++)
+			if (Files[i] && Files[i]->GetDrive() == 0) return;
+	for (auto *drive : old_floppies) delete drive;
+	old_floppies.clear();
+}
+
+static bool change_floppy(const char *path) {
+	fatDrive *old = dynamic_cast<fatDrive*>(Drives[0]);
+	if (Drives[0] && !old) {
+		LOG_MSG("Disk control: A: is not a disk image, left as it is");
+		return false;
+	}
+	if (dos_kernel_disabled && !imageDiskList[0]) {
+		LOG_MSG("Disk control: the guest was booted without a floppy drive");
+		return !*path;
+	}
+	if (!*path && !old && !imageDiskList[0]) return true;
+
+	/* out first: the image is closed even when the next one is the same */
+	if (old) {
+		old->EjectMedia();
+		set_floppy_image(old->loadedDisk);
+	}
+	else if (imageDiskList[0]) {
+		set_floppy_image(new imageDiskEmptyDrive());
+	}
+	if (!*path) return true;
+
+	std::vector<std::string> options;
+	fatDrive *disk = new fatDrive(path, 0, 0, 0, 0, options);
+	if (!disk->loadedDisk || disk->loadedDisk->hardDrive) {
+		delete disk;
+		return false;
+	}
+	if (!disk->created_successfully) {
+		disk->MarkUnreadable();
+		snprintf(disk->info, sizeof(disk->info), "fatDrive %s", path);
+	}
+	DriveManager::ReplaceDisk(0, disk);
+	set_floppy_image(disk->loadedDisk);
+	if (!dos_kernel_disabled) {
+		disk->UpdateDPB(0);
+		mem_writeb(Real2Phys(dos.tables.mediaid), disk->GetMediaByte());
+	}
+	DOS_EnableDriveMenu('A');
+	drop_floppy(old);
+	return true;
+}
+
+static bool change_cd(const char *path) {
+	int drive = cd_drive();
+	if (drive >= 0)
+		return static_cast<isoDrive*>(Drives[drive])->ChangeMedia(*path ? path : "empty") == 0;
+	if (!*path) return true;
+	if (dos_kernel_disabled) {
+		LOG_MSG("Disk control: the guest was booted without a CD-ROM drive");
+		return false;
+	}
+
+	for (drive = 3; drive < DOS_DRIVES - 1 && Drives[drive]; drive++) {}
+	if (drive == DOS_DRIVES - 1) return false;
+	std::vector<std::string> options;
+	int error = -1;
+	const uint8_t mediaid = 0xF8;
+	MSCDEX_SetCDInterface(CDROM_USE_SDL, -1);
+	isoDrive *disc = new isoDrive((char)('A' + drive), path, mediaid, error, options);
+	if (error) {
+		delete disc;
+		return false;
+	}
+	DriveManager::AppendDisk(drive, disc);
+	DriveManager::InitializeDrive(drive);
+	DOS_EnableDriveMenu((char)('A' + drive));
+	mem_writeb(Real2Phys(dos.tables.mediaid) + (unsigned int)drive * dos.tables.dpb_size, mediaid);
+	signed char ide_index = IDE_controller_occupied(1, false) ? -1 : 1;
+	bool ide_slave = false;
+	if (ide_index < 0) IDE_Auto(ide_index, ide_slave);
+	if (ide_index >= 0) IDE_CDROM_Attach(ide_index, ide_slave, (unsigned char)drive);
+	return true;
+}
+
+/* Another image in the drive, or none (""), while the machine runs. If the
+ * image cannot be used the drive is left empty. */
+bool LIBRETRO_DiskChange(bool cd, const char *path) {
+	/* DOS_Drive::info holds "isoDrive " and the path */
+	if (strlen(path) > 240) {
+		LOG_MSG("Disk control: the path is too long: %s", path);
+		return false;
+	}
+	if (cd ? change_cd(path) : change_floppy(path)) return true;
+	if (cd && *path) change_cd("");
+	return false;
+}
 #endif
 
 int DriveManager::GetDisksSize(int drive) {
@@ -599,6 +775,9 @@ void DRIVES_Init() {
 	LOG(LOG_DOSMISC,LOG_DEBUG)("Initializing DOS drives");
 
 	// TODO: DOS kernel exit, reset, guest booting handler
+#ifdef __LIBRETRO__
+	AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(drives_reset));
+#endif
 }
 
 char * DOS_Drive::GetBaseDir(void) {

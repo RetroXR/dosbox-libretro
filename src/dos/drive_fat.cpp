@@ -61,6 +61,7 @@
 #include "bios_disk.h"
 #include "imagedisk_d88.h"
 #include "imagedisk_eltorito.h"
+#include "imagedisk_emptydrive.h"
 #include "imagedisk_int13.h"
 #include "imagedisk_nfd.h"
 #include "imagedisk_teledisk.h"
@@ -2676,6 +2677,46 @@ uint32_t fatDrive::getFirstFreeClust(void) {
 
 bool fatDrive::isRemote(void) {	return false; }
 bool fatDrive::isRemovable(void) { return false; }
+
+#ifdef __LIBRETRO__
+/* The disk in the drive has no filesystem DOS can read: every access fails */
+void fatDrive::MarkUnreadable(void) {
+	sector_size = loadedDisk->getSectSize();
+	unformatted = true;
+	firstRootDirSect = 0;
+	firstDataSector = 0;
+	CountOfClusters = 0;
+	cwdDirCluster = 0;
+	partSectOff = 0;
+	curFatSect = 0xffffffff;
+	fattype = FAT12;
+
+	BPB = {};
+	BPB.v.BPB_BytsPerSec = 512;
+	BPB.v.BPB_SecPerClus = 1;
+	BPB.v.BPB_RsvdSecCnt = 1;
+	BPB.v.BPB_NumFATs = 2;
+	BPB.v.BPB_RootEntCnt = 224;
+	BPB.v.BPB_TotSec16 = 2880;
+	BPB.v.BPB_Media = 0xF0;
+	BPB.v.BPB_FATSz16 = 9;
+	BPB.v.BPB_SecPerTrk = 18;
+	BPB.v.BPB_NumHeads = 2;
+	created_successfully = true;
+}
+
+/* The drive stays, with no disk in it. Files still open on the disk can no
+ * longer reach the image. */
+void fatDrive::EjectMedia(void) {
+	imageDisk *empty = new imageDiskEmptyDrive();
+	empty->Addref();
+	if (loadedDisk) loadedDisk->Release();
+	loadedDisk = empty;
+	opts = {0, 0, 0, 0, 0};
+	strcpy(info, "fatDrive empty");
+	MarkUnreadable();
+}
+#endif
 
 Bits fatDrive::UnMount(void) {
 	delete this;
